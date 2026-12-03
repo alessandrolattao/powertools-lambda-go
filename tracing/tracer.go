@@ -9,10 +9,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/aws-observability/aws-otel-go/exporters/xrayudp"
 	lambdadetector "go.opentelemetry.io/contrib/detectors/aws/lambda"
 	"go.opentelemetry.io/contrib/instrumentation/github.com/aws/aws-lambda-go/otellambda"
-	"go.opentelemetry.io/contrib/instrumentation/github.com/aws/aws-lambda-go/otellambda/xrayconfig"
 	"go.opentelemetry.io/contrib/propagators/aws/xray"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -187,7 +185,7 @@ func parseDaemonAddress(raw string) string {
 	if len(fields) == 1 && !strings.HasPrefix(fields[0], "tcp:") {
 		return fields[0]
 	}
-	return xrayudp.DefaultEndpoint
+	return defaultDaemonAddress
 }
 
 // newProvider builds the tracer provider of the AWS guide "Migrate to
@@ -197,7 +195,7 @@ func newProvider(ctx context.Context, service, address string) (*sdktrace.Tracer
 	if err != nil {
 		return nil, err
 	}
-	exporter, err := xrayudp.NewSpanExporter(ctx, xrayudp.WithEndpoint(address))
+	exporter, err := newUDPExporter(ctx, address)
 	if err != nil {
 		return nil, fmt.Errorf("tracing: X-Ray UDP exporter to %q: %w", address, err)
 	}
@@ -238,22 +236,24 @@ func newResource(ctx context.Context, service string) (*resource.Resource, error
 	return res, nil
 }
 
-// lambdaOptions configures otellambda the way xrayconfig recommends, except
-// for where the parent of the invocation span comes from: xrayconfig reads
-// _X_AMZN_TRACE_ID, which aws-lambda-go sets only while the environment runs
-// one invocation at a time, so the tracer puts the parent in the context
-// itself (withLambdaParent) and otellambda reads no carrier.
+// lambdaOptions configures otellambda the way the OpenTelemetry contrib
+// xrayconfig package recommends (the tracer provider, its flusher and the
+// X-Ray propagator), without importing it: xrayconfig also builds an OTLP gRPC
+// exporter, which would link gRPC into every function. The parent of the
+// invocation span is the exception: xrayconfig reads _X_AMZN_TRACE_ID, which
+// aws-lambda-go sets only while the environment runs one invocation at a
+// time, so the tracer puts the parent in the context itself
+// (withLambdaParent) and otellambda reads no carrier.
 func (t *Tracer) lambdaOptions() []otellambda.Option {
-	var opts []otellambda.Option
-	if t.owned != nil {
-		opts = xrayconfig.WithRecommendedOptions(t.owned)
-	} else {
-		opts = []otellambda.Option{otellambda.WithTracerProvider(t.provider), xrayconfig.WithPropagator()}
-		if flusher, ok := t.provider.(otellambda.Flusher); ok {
-			opts = append(opts, otellambda.WithFlusher(flusher))
-		}
+	opts := []otellambda.Option{
+		otellambda.WithTracerProvider(t.provider),
+		otellambda.WithPropagator(xray.Propagator{}),
+		otellambda.WithEventToCarrier(noCarrier),
 	}
-	return append(opts, otellambda.WithEventToCarrier(noCarrier))
+	if flusher, ok := t.provider.(otellambda.Flusher); ok {
+		opts = append(opts, otellambda.WithFlusher(flusher))
+	}
+	return opts
 }
 
 func noCarrier([]byte) propagation.TextMapCarrier {

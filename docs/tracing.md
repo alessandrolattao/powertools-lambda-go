@@ -71,6 +71,12 @@ through a simple span processor (Lambda freezes the environment between
 invocations, so spans are sent as they end), X-Ray trace ids, the X-Ray
 propagator, and the Lambda resource with `service.name` set to your service.
 
+The exporter is the tracer's own: it writes the same datagrams as the ADOT
+X-Ray UDP exporter, byte for byte, without importing it. That exporter, like
+otellambda's `xrayconfig`, links the OTLP collector's gRPC stubs into every
+function, and gRPC keeps alive every exported method of the binary through
+`text/template`.
+
 `CaptureLambdaHandler` wraps the handler with
 [otellambda](https://pkg.go.dev/go.opentelemetry.io/contrib/instrumentation/github.com/aws/aws-lambda-go/otellambda):
 each invocation is a server span, an X-Ray segment, joined to the trace Lambda
