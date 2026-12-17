@@ -26,6 +26,16 @@
 // propagator as the OpenTelemetry globals (WithGlobals), so that every
 // instrumentation in the process joins the same traces.
 //
+// The exporter writes each span in one UDP datagram, which leaves a span
+// about 48 KiB. The provider limits attribute values to 32,768 characters
+// unless OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT or
+// OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT sets another limit, and the exporter cuts
+// a span still too large, its largest attributes, events and status message
+// first and its annotations last. A cut span, or one too large to send, is
+// reported once per instrumentation scope through the OpenTelemetry error
+// handler. A datagram the X-Ray endpoint refuses for a moment is sent again
+// without a report; refusals on two exports in a row are reported once.
+//
 // # The invocation
 //
 // CaptureLambdaHandler wraps the handler with otellambda: every invocation is
@@ -135,7 +145,8 @@
 //     error is stored as its message, and a stream (io.Reader) is never
 //     consumed. Metadata that would take a span past 32 KiB is dropped,
 //     where Python lets the X-Ray daemon reject the segment ("message too
-//     long").
+//     long"); attribute values are limited, and a span still too large is
+//     cut to fit its datagram.
 //   - The tracer turns itself off when there is no X-Ray endpoint, which
 //     Python cannot see. AWS_CHALICE_CLI_MODE is Python only.
 //   - The cold start is one decision shared by every Powertools utility.

@@ -163,6 +163,7 @@ nest under the span.
 | **Disable Tracing** | Explicitly disables all tracing | `POWERTOOLS_TRACE_DISABLED` | `false` |
 | **Response Capture** | Captures Lambda or function return as metadata | `POWERTOOLS_TRACER_CAPTURE_RESPONSE` | `true` |
 | **Error Capture** | Captures Lambda or function error as metadata | `POWERTOOLS_TRACER_CAPTURE_ERROR` | `true` |
+| **Attribute value length** | Truncates longer span attribute values | `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | `32768` |
 
 Both capture variables can be overridden per function with
 `WithCaptureResponse` and `WithCaptureError`. Lambda sets
@@ -186,7 +187,42 @@ span a subsegment, and attributes become metadata of the `default` namespace.
   attribute as a JSON string.
 * A span reaches the X-Ray endpoint as one UDP datagram. Metadata that would
   take a span past 32 KiB of JSON is dropped, so that the span, and its
-  annotations, still arrive.
+  annotations, still arrive. The next section says how the rest of a span is
+  kept within the datagram.
+
+### Spans larger than a datagram
+
+The exporter writes each span in one UDP datagram: the X-Ray header and the
+base64 of the span in OTLP, at most 65,507 bytes, which leaves the span about
+48 KiB. A larger write fails with "message too long" and the span is lost,
+so `New` keeps spans within the datagram:
+
+* The tracer provider limits attribute values to 32,768 characters, where
+  OpenTelemetry leaves them unlimited. A longer value, such as the SQL
+  statement a database instrumentation records in `db.query.text`, is
+  truncated. `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, or
+  `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`, sets another limit (`-1` for none);
+  metadata then keeps within the lower of the limit and its 32 KiB.
+* What the limit does not bound can still be too large: event attributes,
+  which the OpenTelemetry Go SDK does not truncate (the message of a recorded
+  error), the status message, many long attributes. The exporter cuts such a
+  span, as X-Ray requires a segment document to fit its 64 kB: the largest
+  attributes, events, links and status message go first, annotations last.
+  The span arrives with its ids, name, times and status code, and counts what
+  it lost in the OTLP `dropped_attributes_count`, `dropped_events_count` and
+  `dropped_links_count` fields. A span that does not fit even then (its name
+  alone larger than a datagram) is not sent.
+* A cut span, or one not sent, is reported once per instrumentation scope
+  through the OpenTelemetry error handler (`otel.SetErrorHandler`), with the
+  span's name, its size and what it lost; later ones go to the debug log
+  (`POWERTOOLS_DEBUG`), so that a function does not write a warning per span.
+
+The X-Ray endpoint can refuse a datagram for a moment. Linux reports the
+refusal on the next write ("connection refused"), which does not send its
+own datagram: the exporter sends it again, and a single refusal is not
+reported. Refusals on two exports in a row are reported once, until a write
+meets none. A failed write is reported once, by the span processor, through
+the same error handler.
 
 Python opens a `## <handler>` subsegment for the handler. In Go the invocation
 span otellambda opens is that span: annotations and metadata of the handler go
@@ -323,5 +359,6 @@ error status and the parent from the Lambda trace header.
 | `aiohttp_trace_config` | not ported (Python only) |
 | `tracer.provider` | `Provider` |
 | `jsonpickle` serialization | `encoding/json/v2`; errors as messages, streams skipped, 32 KiB per span |
+| a segment over the UDP datagram is lost ("message too long") | attribute values limited, a span still too large cut to fit, reported once |
 | disabled outside Lambda, under SAM and Chalice | disabled outside Lambda, under SAM, and without an X-Ray endpoint |
 | cold start flag per utility | one cold start decision shared by every utility |

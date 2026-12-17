@@ -245,3 +245,15 @@ func TestSanitizeAnnotationKey(t *testing.T) {
 		assert.Equal(t, want, SanitizeAnnotationKey(in), in)
 	}
 }
+
+// A length limit on attribute values below the budget lowers the budget, so
+// that the tracer provider never cuts the JSON of a namespace short.
+func TestPutMetadataKeepsWithinTheAttributeValueLengthLimit(t *testing.T) {
+	t.Setenv(spanAttributeValueLengthEnv, "64")
+	ctx, end := spanContext(t)
+
+	PutMetadata(ctx, "small", "fits", "ns")
+	PutMetadata(ctx, "big", strings.Repeat("x", 64), "ns")
+
+	assert.Equal(t, map[string]any{"small": "fits"}, metadata(t, end(), "ns"))
+}

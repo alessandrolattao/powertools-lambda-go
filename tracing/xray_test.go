@@ -10,12 +10,15 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
@@ -235,6 +238,38 @@ func TestXRayEndpointReceivesTheInvocation(t *testing.T) {
 	for _, s := range spans {
 		assert.Equal(t, tracepb.Status_STATUS_CODE_ERROR, s.GetStatus().GetCode(), "%s failed", s.GetName())
 	}
+}
+
+// A span of another instrumentation with a long attribute, such as the SQL
+// statement a database client span records in db.query.text, reaches X-Ray:
+// the provider New builds caps attribute values, so the span fits one
+// datagram.
+func TestXRayEndpointReceivesASpanWithALongAttribute(t *testing.T) {
+	endpoint := newXRayEndpoint(t)
+	lambdaEnvironment(t)
+	t.Setenv(DaemonAddressEnv, endpoint.address())
+	t.Setenv(spanAttributeValueLengthEnv, "")
+	t.Setenv(attributeValueLengthEnv, "")
+
+	tracer := New(WithGlobals(false))
+	t.Cleanup(func() { assert.NoError(t, tracer.Shutdown(context.Background())) })
+
+	statement := "SELECT " + strings.Repeat("ST_AsMVT(tile), ", 84<<10/16) + "1"
+	ctx := invocationContext(t, "req-sql", testHeader)
+	_, span := tracer.Provider().Tracer("github.com/exaring/otelpgx").Start(withLambdaParent(ctx), "SELECT",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attribute.String("db.query.text", statement)))
+	span.End()
+
+	require.Eventually(t, func() bool {
+		endpoint.mu.Lock()
+		defer endpoint.mu.Unlock()
+		return len(endpoint.spans) == 1
+	}, 5*time.Second, 10*time.Millisecond, "the span reaches the endpoint")
+	got := endpoint.spans[0]
+	assert.Equal(t, "SELECT", got.GetName())
+	assert.Equal(t, statement[:metadataBudget], got.attr("db.query.text").GetStringValue(),
+		"the statement is truncated to the attribute value length limit")
 }
 
 func TestXRayEndpointUnsampledTrace(t *testing.T) {

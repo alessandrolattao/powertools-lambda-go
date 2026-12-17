@@ -228,3 +228,26 @@ func TestADisabledTracerHasNothingToFlush(t *testing.T) {
 	require.NoError(t, tracer.ForceFlush(t.Context()))
 	require.NoError(t, tracer.Shutdown(t.Context()))
 }
+
+func TestSpanLimitsBoundAttributeValues(t *testing.T) {
+	tests := []struct {
+		name          string
+		span, general string
+		want          int
+	}{
+		{name: "no variable: the X-Ray default", want: metadataBudget},
+		{name: "the span variable", span: "100", general: "200", want: 100},
+		{name: "the general variable", general: "200", want: 200},
+		{name: "no limit, asked for", span: "-1", want: -1},
+		{name: "not a number: the X-Ray default", span: "many", want: metadataBudget},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(spanAttributeValueLengthEnv, tt.span)
+			t.Setenv(attributeValueLengthEnv, tt.general)
+			limits := spanLimits()
+			assert.Equal(t, tt.want, limits.AttributeValueLengthLimit)
+			assert.Equal(t, sdktrace.DefaultAttributeCountLimit, limits.AttributeCountLimit, "the other limits are OpenTelemetry's")
+		})
+	}
+}

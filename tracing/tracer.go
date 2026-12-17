@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 
 	lambdadetector "go.opentelemetry.io/contrib/detectors/aws/lambda"
@@ -29,6 +30,13 @@ const (
 	// DaemonAddressEnv is where Lambda says the X-Ray endpoint listens, when
 	// the function has active tracing on.
 	DaemonAddressEnv = "AWS_XRAY_DAEMON_ADDRESS"
+)
+
+// The OpenTelemetry variables that limit the length of attribute values, the
+// span one first.
+const (
+	spanAttributeValueLengthEnv = "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT"
+	attributeValueLengthEnv     = "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"
 )
 
 // instrumentation is the instrumentation scope of the spans the tracer opens.
@@ -203,7 +211,28 @@ func newProvider(ctx context.Context, service, address string) (*sdktrace.Tracer
 		sdktrace.WithSpanProcessor(sdktrace.NewSimpleSpanProcessor(exporter)),
 		sdktrace.WithResource(res),
 		sdktrace.WithIDGenerator(xray.NewIDGenerator()),
+		sdktrace.WithRawSpanLimits(spanLimits()),
 	), nil
+}
+
+// spanLimits returns the OpenTelemetry span limits of the provider New
+// builds: the SDK's, from the OTEL_* variables, except that attribute values
+// are limited to metadataBudget characters when neither
+// OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT nor OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT
+// holds a number, where OpenTelemetry leaves them unlimited.
+//
+// A span reaches X-Ray in one UDP datagram (see maxDatagram), and one long
+// attribute is enough to lose it: an instrumentation that records a long SQL
+// statement in db.query.text, say. The limit truncates such values and keeps
+// a span with one of them within the datagram, while leaving whole the
+// metadata PutMetadata keeps within the same budget. The exporter cuts
+// what still does not fit (see udpClient.fit).
+func spanLimits() sdktrace.SpanLimits {
+	limits := sdktrace.NewSpanLimits()
+	if _, err := strconv.Atoi(cmp.Or(env.Get(spanAttributeValueLengthEnv), env.Get(attributeValueLengthEnv))); err != nil {
+		limits.AttributeValueLengthLimit = metadataBudget
+	}
+	return limits
 }
 
 // newResource describes the function: the Lambda attributes, the SDK's

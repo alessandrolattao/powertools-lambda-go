@@ -37,8 +37,20 @@ const (
 // X-Ray endpoint takes a span in one UDP datagram, at most 64 KiB once
 // base64-encoded; a span over it is lost whole, annotations included, which
 // Powertools Python reports as "message too long". Metadata that would cross
-// the budget is dropped instead.
+// the budget is dropped instead. It is also the default length limit of
+// attribute values (see spanLimits).
 const metadataBudget = 32 << 10
+
+// metadataLimit returns the budget of a span's metadata: metadataBudget, or
+// the length limit of attribute values the OTEL_* variables set when it is
+// lower. The limit counts characters, and a JSON document has at least as many
+// bytes, so the tracer provider never cuts a namespace's JSON short.
+func metadataLimit() int {
+	if limit := sdktrace.NewSpanLimits().AttributeValueLengthLimit; limit >= 0 && limit < metadataBudget {
+		return limit
+	}
+	return metadataBudget
+}
 
 // AnnotationValue is the type of an annotation: X-Ray indexes strings,
 // numbers and booleans.
@@ -217,7 +229,7 @@ func encodeMetadata(value any) (jsontext.Value, bool) {
 }
 
 // putMetadata merges key and value into the namespace's attribute of span. It
-// reports false when the metadata of the span would cross metadataBudget.
+// reports false when the metadata of the span would cross metadataLimit.
 func putMetadata(span trace.Span, namespace, key string, value jsontext.Value) bool {
 	defer lockSpan(span).Unlock()
 
@@ -238,7 +250,7 @@ func putMetadata(span trace.Span, namespace, key string, value jsontext.Value) b
 	}
 	entries[key] = value
 	document, err := json.Marshal(entries, json.Deterministic(true))
-	if err != nil || others+len(document) > metadataBudget {
+	if err != nil || others+len(document) > metadataLimit() {
 		return false
 	}
 	span.SetAttributes(attribute.String(name, string(document)))
